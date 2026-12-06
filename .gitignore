@@ -1,0 +1,7 @@
+venv/
+.venv/
+.env
+__pycache__/
+*.pyc
+qdrant_local/
+.pytest_cache/
