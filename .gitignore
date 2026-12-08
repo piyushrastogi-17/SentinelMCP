@@ -1,7 +1,31 @@
+# Secrets & Environment Variables
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+
+# Python Virtual Environment & Cache
 venv/
 .venv/
-.env
 __pycache__/
-*.pyc
-qdrant_local/
+*.py[cod]
+*$py.class
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local Vector DB Storage & Logs (rebuilt via ingest.py)
+qdrant_local/
+logs/
+*.log
+
+# OS & Editor Files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
