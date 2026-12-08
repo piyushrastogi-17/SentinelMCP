@@ -1,17 +1,23 @@
-"""Glass Tower Day 1 FastAPI service (Layer 0 LLM API + Layer 1 Prompt + Layer 2 Hybrid RAG)."""
+"""Glass Tower Day 1 FastAPI service (Layer 0 LLM + Layer 1 Prompt + Layer 2 Hybrid RAG + Low-Latency Optimizations)."""
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 import ssl
+import threading
 import time
+from collections import OrderedDict
+from collections.abc import Iterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Literal, Protocol
 
 import certifi
 import httpx2
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
@@ -30,12 +36,12 @@ UserRole = Literal["intern", "employee", "hr_admin"]
 
 
 class AskRequest(BaseModel):
-    """Incoming request schema for POST /v1/ask."""
+    """Incoming request schema for POST /v1/ask and POST /v1/ask/stream."""
 
     question: str = Field(..., min_length=1, max_length=2000, description="User's question.")
     user_role: UserRole = Field(
         default="intern",
-        description="Caller RBAC role enforced at Qdrant retrieval pre-filtering.",
+        description="Caller RBAC role enforced at Qdrant retrieval pre-filtering and cache keying.",
     )
 
 
@@ -47,6 +53,9 @@ class AskResponse(BaseModel):
     prompt_version: str
     model: str
     latency_ms: float
+    retrieval_ms: float = 0.0
+    llm_ms: float = 0.0
+    cached: bool = False
 
 
 class HealthResponse(BaseModel):
@@ -58,6 +67,7 @@ class HealthResponse(BaseModel):
     collection: str
     indexed_chunks: int
     gemini_configured: bool
+    cache_entries: int = 0
 
 
 class LLMGenerator(Protocol):
@@ -67,8 +77,85 @@ class LLMGenerator(Protocol):
         ...
 
 
+@dataclass(frozen=True)
+class _CacheEntry:
+    answer: str
+    citations: list[str]
+    expires_at: float
+
+
+class RoleScopedCache:
+    """Thread-safe TTL cache strictly partitioned by (user_role, prompt_version, model, question).
+
+    Enforces Layer 6 security invariant: an intern can never receive an hr_admin's cached answer.
+    """
+
+    def __init__(self, ttl_seconds: int = 300, max_entries: int = 256) -> None:
+        self._ttl_seconds = max(0, ttl_seconds)
+        self._max_entries = max(1, max_entries)
+        self._lock = threading.Lock()
+        self._store: OrderedDict[tuple[str, str, str, str], _CacheEntry] = OrderedDict()
+
+    @staticmethod
+    def _normalize_question(question: str) -> str:
+        return re.sub(r"\s+", " ", question.strip().lower())
+
+    def _make_key(
+        self, user_role: str, prompt_version: str, model: str, question: str
+    ) -> tuple[str, str, str, str]:
+        return (user_role, prompt_version, model, self._normalize_question(question))
+
+    def get(
+        self, user_role: str, prompt_version: str, model: str, question: str
+    ) -> tuple[str, list[str]] | None:
+        if self._ttl_seconds <= 0:
+            return None
+        key = self._make_key(user_role, prompt_version, model, question)
+        now = time.monotonic()
+        with self._lock:
+            entry = self._store.get(key)
+            if entry is None:
+                return None
+            if entry.expires_at <= now:
+                self._store.pop(key, None)
+                return None
+            self._store.move_to_end(key)
+            return entry.answer, list(entry.citations)
+
+    def set(
+        self,
+        user_role: str,
+        prompt_version: str,
+        model: str,
+        question: str,
+        answer: str,
+        citations: list[str],
+    ) -> None:
+        if self._ttl_seconds <= 0:
+            return
+        key = self._make_key(user_role, prompt_version, model, question)
+        expires_at = time.monotonic() + self._ttl_seconds
+        with self._lock:
+            self._store[key] = _CacheEntry(
+                answer=answer,
+                citations=list(citations),
+                expires_at=expires_at,
+            )
+            self._store.move_to_end(key)
+            while len(self._store) > self._max_entries:
+                self._store.popitem(last=False)
+
+    def size(self) -> int:
+        now = time.monotonic()
+        with self._lock:
+            expired = [k for k, v in self._store.items() if v.expires_at <= now]
+            for k in expired:
+                self._store.pop(k, None)
+            return len(self._store)
+
+
 def _build_resilient_httpx_client() -> httpx2.Client:
-    """Create an httpx2 client resilient to Windows/OpenSSL 3.0 UNEXPECTED_EOF TLS drops."""
+    """Create a keep-alive httpx2 client resilient to Windows/OpenSSL 3.0 UNEXPECTED_EOF drops."""
     ssl_ctx = ssl.create_default_context(cafile=certifi.where())
     if hasattr(ssl, "OP_IGNORE_UNEXPECTED_EOF"):
         ssl_ctx.options |= ssl.OP_IGNORE_UNEXPECTED_EOF
@@ -77,12 +164,47 @@ def _build_resilient_httpx_client() -> httpx2.Client:
         http2=False,
         follow_redirects=True,
         timeout=httpx2.Timeout(60.0, connect=15.0),
-        limits=httpx2.Limits(max_keepalive_connections=0),
+        limits=httpx2.Limits(
+            max_connections=20,
+            max_keepalive_connections=5,
+            keepalive_expiry=30.0,
+        ),
     )
 
 
+def _build_user_message(question: str, context_block: str) -> str:
+    return (
+        f"{context_block}\n\n"
+        f"Question: {question}\n\n"
+        "Remember: Answer ONLY from <context>, cite claims inline as [doc_name §section], "
+        'or say "I don\'t know based on current company docs. Please contact HR." if missing.'
+    )
+
+
+def _build_generation_config(
+    prompt_cfg: PromptConfig, include_thinking: bool = True
+) -> types.GenerateContentConfig:
+    """Build Gemini GenerateContentConfig with output cap and model-appropriate minimal thinking."""
+    kwargs: dict[str, object] = {
+        "system_instruction": prompt_cfg.system_prompt,
+        "temperature": prompt_cfg.temperature,
+        "max_output_tokens": prompt_cfg.max_output_tokens,
+    }
+    if include_thinking:
+        model_lower = prompt_cfg.model.lower()
+        if "gemini-3" in model_lower and prompt_cfg.thinking_level:
+            kwargs["thinking_config"] = types.ThinkingConfig(
+                thinking_level=prompt_cfg.thinking_level
+            )
+        elif "gemini-2.5" in model_lower and prompt_cfg.thinking_budget is not None:
+            kwargs["thinking_config"] = types.ThinkingConfig(
+                thinking_budget=prompt_cfg.thinking_budget
+            )
+    return types.GenerateContentConfig(**kwargs)
+
+
 class GeminiLLMGenerator:
-    """Layer 0 LLM wrapper calling Google Gemini via `google-genai`."""
+    """Layer 0 LLM wrapper calling Google Gemini via `google-genai` (sync + streaming)."""
 
     def __init__(self, api_key: str) -> None:
         self._api_key = api_key
@@ -111,7 +233,7 @@ class GeminiLLMGenerator:
                 pass
             self._http_client = None
 
-    def generate(self, question: str, context_block: str, prompt_cfg: PromptConfig) -> str:
+    def _ensure_client(self) -> genai.Client:
         if self._client is None:
             raise HTTPException(
                 status_code=503,
@@ -120,23 +242,22 @@ class GeminiLLMGenerator:
                     "set GEMINI_API_KEY, and restart the server."
                 ),
             )
+        return self._client
 
-        user_message = (
-            f"{context_block}\n\n"
-            f"Question: {question}\n\n"
-            "Remember: Answer ONLY from <context>, cite claims inline as [doc_name §section], "
-            'or say "I don\'t know based on current company docs. Please contact HR." if missing.'
-        )
-
+    def generate(self, question: str, context_block: str, prompt_cfg: PromptConfig) -> str:
+        self._ensure_client()
+        user_message = _build_user_message(question, context_block)
+        include_thinking = True
         last_transport_err: Exception | None = None
+
         for attempt in range(3):
             try:
-                response = self._client.models.generate_content(
+                client = self._ensure_client()
+                response = client.models.generate_content(
                     model=prompt_cfg.model,
                     contents=user_message,
-                    config=types.GenerateContentConfig(
-                        system_instruction=prompt_cfg.system_prompt,
-                        temperature=prompt_cfg.temperature,
+                    config=_build_generation_config(
+                        prompt_cfg, include_thinking=include_thinking
                     ),
                 )
                 text = (response.text or "").strip()
@@ -144,11 +265,16 @@ class GeminiLLMGenerator:
                     return get_settings().fallback_answer
                 return text
             except genai_errors.APIError as exc:
+                msg = str(exc.message or exc)
+                if include_thinking and exc.code == 400 and "thinking" in msg.lower():
+                    logger.warning("Model rejected thinking_config; retrying without it.")
+                    include_thinking = False
+                    continue
                 status_code = exc.code if isinstance(exc.code, int) and 400 <= exc.code < 600 else 502
-                logger.error("Gemini API error (%s): %s", status_code, exc.message)
+                logger.error("Gemini API error (%s): %s", status_code, msg)
                 raise HTTPException(
                     status_code=status_code,
-                    detail=f"Gemini API error ({status_code}): {exc.message}",
+                    detail=f"Gemini API error ({status_code}): {msg}",
                 ) from exc
             except (httpx2.ConnectError, httpx2.RemoteProtocolError, httpx2.ReadError, ssl.SSLError) as exc:
                 last_transport_err = exc
@@ -159,12 +285,70 @@ class GeminiLLMGenerator:
                 )
                 self._init_client()
                 if attempt < 2:
-                    time.sleep(0.6 * (attempt + 1))
+                    time.sleep(0.4 * (attempt + 1))
 
         raise HTTPException(
             status_code=502,
             detail=(
                 f"Failed to reach Gemini API over TLS after 3 attempts: {last_transport_err}. "
+                "Check your network, VPN, firewall, or antivirus HTTPS scanning."
+            ),
+        )
+
+    def generate_stream(
+        self, question: str, context_block: str, prompt_cfg: PromptConfig
+    ) -> Iterator[str]:
+        """Yield text deltas from Gemini as soon as tokens arrive (low TTFT)."""
+        self._ensure_client()
+        user_message = _build_user_message(question, context_block)
+        include_thinking = True
+        last_transport_err: Exception | None = None
+
+        for attempt in range(3):
+            emitted_any = False
+            try:
+                client = self._ensure_client()
+                stream = client.models.generate_content_stream(
+                    model=prompt_cfg.model,
+                    contents=user_message,
+                    config=_build_generation_config(
+                        prompt_cfg, include_thinking=include_thinking
+                    ),
+                )
+                for chunk in stream:
+                    delta = chunk.text or ""
+                    if delta:
+                        emitted_any = True
+                        yield delta
+                return
+            except genai_errors.APIError as exc:
+                msg = str(exc.message or exc)
+                if not emitted_any and include_thinking and exc.code == 400 and "thinking" in msg.lower():
+                    logger.warning("Model rejected thinking_config during stream; retrying without it.")
+                    include_thinking = False
+                    continue
+                status_code = exc.code if isinstance(exc.code, int) and 400 <= exc.code < 600 else 502
+                logger.error("Gemini stream API error (%s): %s", status_code, msg)
+                raise HTTPException(
+                    status_code=status_code,
+                    detail=f"Gemini API error ({status_code}): {msg}",
+                ) from exc
+            except (httpx2.ConnectError, httpx2.RemoteProtocolError, httpx2.ReadError, ssl.SSLError) as exc:
+                last_transport_err = exc
+                logger.warning(
+                    "Transient TLS/network error streaming Gemini (attempt %d/3): %s",
+                    attempt + 1,
+                    exc,
+                )
+                self._init_client()
+                if emitted_any or attempt >= 2:
+                    break
+                time.sleep(0.4 * (attempt + 1))
+
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                f"Failed to stream from Gemini API over TLS: {last_transport_err}. "
                 "Check your network, VPN, firewall, or antivirus HTTPS scanning."
             ),
         )
@@ -186,6 +370,10 @@ def _build_citations(answer: str, chunks: list[RetrievedChunk]) -> list[str]:
     return citations
 
 
+def _sse_event(event: str, payload: dict[str, object]) -> str:
+    return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
 def create_app(
     settings: Settings | None = None,
     retriever: HybridRetriever | None = None,
@@ -204,11 +392,17 @@ def create_app(
         app.state.llm = llm_generator or GeminiLLMGenerator(
             cfg.gemini_api_key if cfg.has_gemini_api_key else ""
         )
+        app.state.cache = RoleScopedCache(
+            ttl_seconds=cfg.cache_ttl_seconds,
+            max_entries=cfg.cache_max_entries,
+        )
         logger.info(
-            "Glass Tower Day 1 ready | prompt=%s | model=%s | qdrant=%s",
+            "Glass Tower ready | prompt=%s | model=%s | top_k=%d | max_out=%d | cache_ttl=%ds",
             prompt_cfg.version,
             prompt_cfg.model,
-            cfg.qdrant_path,
+            cfg.retrieval_top_k,
+            prompt_cfg.max_output_tokens,
+            cfg.cache_ttl_seconds,
         )
         try:
             yield
@@ -220,7 +414,7 @@ def create_app(
 
     app = FastAPI(
         title="Glass Tower — Acme Enterprise AI Agent (Day 1)",
-        description="Layer 0 (Gemini API) + Layer 1 (Versioned Prompt) + Layer 2 (Permission-Aware Hybrid RAG)",
+        description="Layer 0 (Gemini API) + Layer 1 (Versioned Prompt) + Layer 2 (Permission-Aware Hybrid RAG) + Low-Latency Streaming & Role-Keyed Cache",
         version=prompt_cfg.version,
         lifespan=lifespan,
     )
@@ -230,6 +424,7 @@ def create_app(
         active_retriever: HybridRetriever = app.state.retriever
         active_cfg: Settings = app.state.settings
         active_prompt: PromptConfig = app.state.prompt_config
+        active_cache: RoleScopedCache = app.state.cache
         count = 0
         if active_retriever.client.collection_exists(active_cfg.collection_name):
             count = active_retriever.client.count(
@@ -243,6 +438,7 @@ def create_app(
             collection=active_cfg.collection_name,
             indexed_chunks=count,
             gemini_configured=active_cfg.has_gemini_api_key,
+            cache_entries=active_cache.size(),
         )
 
     @app.post("/v1/ask", response_model=AskResponse)
@@ -252,12 +448,41 @@ def create_app(
         active_prompt: PromptConfig = app.state.prompt_config
         active_cfg: Settings = app.state.settings
         active_llm: LLMGenerator = app.state.llm
+        active_cache: RoleScopedCache = app.state.cache
 
+        # Layer 6: Role-keyed response cache lookup
+        cached_hit = active_cache.get(
+            user_role=payload.user_role,
+            prompt_version=active_prompt.version,
+            model=active_prompt.model,
+            question=payload.question,
+        )
+        if cached_hit is not None:
+            answer, citations = cached_hit
+            elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
+            logger.info(
+                "ask | role=%s | cached=True | total_ms=%.2f",
+                payload.user_role,
+                elapsed_ms,
+            )
+            return AskResponse(
+                answer=answer,
+                citations=citations,
+                prompt_version=active_prompt.version,
+                model=active_prompt.model,
+                latency_ms=elapsed_ms,
+                retrieval_ms=0.0,
+                llm_ms=0.0,
+                cached=True,
+            )
+
+        t_ret_start = time.perf_counter()
         chunks = active_retriever.search(
             query=payload.question,
             user_role=payload.user_role,
             top_k=active_cfg.retrieval_top_k,
         )
+        retrieval_ms = round((time.perf_counter() - t_ret_start) * 1000, 2)
 
         if not chunks:
             elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
@@ -267,22 +492,38 @@ def create_app(
                 prompt_version=active_prompt.version,
                 model=active_prompt.model,
                 latency_ms=elapsed_ms,
+                retrieval_ms=retrieval_ms,
+                llm_ms=0.0,
+                cached=False,
             )
 
         context_block = format_context_block(chunks)
+        t_llm_start = time.perf_counter()
         answer = active_llm.generate(
             question=payload.question,
             context_block=context_block,
             prompt_cfg=active_prompt,
         )
+        llm_ms = round((time.perf_counter() - t_llm_start) * 1000, 2)
+
         citations = _build_citations(answer, chunks)
+        active_cache.set(
+            user_role=payload.user_role,
+            prompt_version=active_prompt.version,
+            model=active_prompt.model,
+            question=payload.question,
+            answer=answer,
+            citations=citations,
+        )
         elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
 
         logger.info(
-            "ask | role=%s | chunks=%d | prompt=%s | latency_ms=%.2f",
+            "ask | role=%s | chunks=%d | prompt=%s | retrieval_ms=%.2f | llm_ms=%.2f | total_ms=%.2f | cached=False",
             payload.user_role,
             len(chunks),
             active_prompt.version,
+            retrieval_ms,
+            llm_ms,
             elapsed_ms,
         )
 
@@ -292,6 +533,154 @@ def create_app(
             prompt_version=active_prompt.version,
             model=active_prompt.model,
             latency_ms=elapsed_ms,
+            retrieval_ms=retrieval_ms,
+            llm_ms=llm_ms,
+            cached=False,
+        )
+
+    @app.post("/v1/ask/stream")
+    def ask_stream(payload: AskRequest) -> StreamingResponse:
+        """Stream answer tokens via Server-Sent Events (SSE) for low Time-To-First-Token."""
+        active_retriever: HybridRetriever = app.state.retriever
+        active_prompt: PromptConfig = app.state.prompt_config
+        active_cfg: Settings = app.state.settings
+        active_llm: LLMGenerator = app.state.llm
+        active_cache: RoleScopedCache = app.state.cache
+
+        def event_stream() -> Iterator[str]:
+            start = time.perf_counter()
+
+            # Layer 6: Role-keyed cache hit -> instant response
+            cached_hit = active_cache.get(
+                user_role=payload.user_role,
+                prompt_version=active_prompt.version,
+                model=active_prompt.model,
+                question=payload.question,
+            )
+            if cached_hit is not None:
+                answer, citations = cached_hit
+                elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
+                logger.info(
+                    "ask_stream | role=%s | cached=True | total_ms=%.2f",
+                    payload.user_role,
+                    elapsed_ms,
+                )
+                yield _sse_event("token", {"text": answer})
+                yield _sse_event(
+                    "done",
+                    AskResponse(
+                        answer=answer,
+                        citations=citations,
+                        prompt_version=active_prompt.version,
+                        model=active_prompt.model,
+                        latency_ms=elapsed_ms,
+                        retrieval_ms=0.0,
+                        llm_ms=0.0,
+                        cached=True,
+                    ).model_dump(),
+                )
+                return
+
+            t_ret_start = time.perf_counter()
+            chunks = active_retriever.search(
+                query=payload.question,
+                user_role=payload.user_role,
+                top_k=active_cfg.retrieval_top_k,
+            )
+            retrieval_ms = round((time.perf_counter() - t_ret_start) * 1000, 2)
+
+            if not chunks:
+                answer = active_cfg.fallback_answer
+                elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
+                yield _sse_event("token", {"text": answer})
+                yield _sse_event(
+                    "done",
+                    AskResponse(
+                        answer=answer,
+                        citations=[],
+                        prompt_version=active_prompt.version,
+                        model=active_prompt.model,
+                        latency_ms=elapsed_ms,
+                        retrieval_ms=retrieval_ms,
+                        llm_ms=0.0,
+                        cached=False,
+                    ).model_dump(),
+                )
+                return
+
+            context_block = format_context_block(chunks)
+            t_llm_start = time.perf_counter()
+            parts: list[str] = []
+
+            try:
+                if hasattr(active_llm, "generate_stream"):
+                    for delta in active_llm.generate_stream(
+                        question=payload.question,
+                        context_block=context_block,
+                        prompt_cfg=active_prompt,
+                    ):
+                        parts.append(delta)
+                        yield _sse_event("token", {"text": delta})
+                else:
+                    full = active_llm.generate(
+                        question=payload.question,
+                        context_block=context_block,
+                        prompt_cfg=active_prompt,
+                    )
+                    parts.append(full)
+                    yield _sse_event("token", {"text": full})
+            except HTTPException as exc:
+                yield _sse_event("error", {"status": exc.status_code, "detail": str(exc.detail)})
+                return
+            except Exception as exc:
+                logger.exception("Unexpected error in ask_stream")
+                yield _sse_event("error", {"status": 500, "detail": str(exc)})
+                return
+
+            llm_ms = round((time.perf_counter() - t_llm_start) * 1000, 2)
+            answer = "".join(parts).strip() or active_cfg.fallback_answer
+            citations = _build_citations(answer, chunks)
+            active_cache.set(
+                user_role=payload.user_role,
+                prompt_version=active_prompt.version,
+                model=active_prompt.model,
+                question=payload.question,
+                answer=answer,
+                citations=citations,
+            )
+            elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
+
+            logger.info(
+                "ask_stream | role=%s | chunks=%d | prompt=%s | retrieval_ms=%.2f | llm_ms=%.2f | total_ms=%.2f | cached=False",
+                payload.user_role,
+                len(chunks),
+                active_prompt.version,
+                retrieval_ms,
+                llm_ms,
+                elapsed_ms,
+            )
+
+            yield _sse_event(
+                "done",
+                AskResponse(
+                    answer=answer,
+                    citations=citations,
+                    prompt_version=active_prompt.version,
+                    model=active_prompt.model,
+                    latency_ms=elapsed_ms,
+                    retrieval_ms=retrieval_ms,
+                    llm_ms=llm_ms,
+                    cached=False,
+                ).model_dump(),
+            )
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
         )
 
     @app.get("/", response_class=HTMLResponse)
@@ -452,6 +841,7 @@ CHAT_UI_HTML = """<!DOCTYPE html>
       color: var(--muted);
       display: flex;
       flex-wrap: wrap;
+      align-items: center;
       gap: 8px;
     }
     .cite-pill {
@@ -462,6 +852,16 @@ CHAT_UI_HTML = """<!DOCTYPE html>
       border-radius: 6px;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 0.72rem;
+    }
+    .cache-pill {
+      background: rgba(245, 158, 11, 0.14);
+      color: var(--warn);
+      border: 1px solid rgba(245, 158, 11, 0.35);
+      padding: 2px 7px;
+      border-radius: 6px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.7rem;
+      font-weight: 600;
     }
     form {
       display: flex;
@@ -504,7 +904,7 @@ CHAT_UI_HTML = """<!DOCTYPE html>
     <header>
       <div class="brand">
         <h1>Glass Tower · Acme Enterprise AI</h1>
-        <p>Layer 0 (Gemini) · Layer 1 (Versioned Prompt) · Layer 2 (RBAC Hybrid RAG)</p>
+        <p>Layer 0 (Streaming Gemini) · Layer 1 (Versioned Prompt) · Layer 2 (RBAC Hybrid RAG) · Layer 6 (Role Cache)</p>
       </div>
       <div class="controls">
         <label class="role-label" for="role">Role:</label>
@@ -526,7 +926,7 @@ CHAT_UI_HTML = """<!DOCTYPE html>
 
     <div id="messages">
       <div class="msg bot">
-        Welcome to <strong>Acme AI</strong>. Select a role above (<code>intern</code>, <code>employee</code>, or <code>hr_admin</code>) and ask a question about company policies.
+        Welcome to <strong>Acme AI</strong>. Select a role above (<code>intern</code>, <code>employee</code>, or <code>hr_admin</code>) and ask a question about company policies. Responses stream live!
       </div>
     </div>
 
@@ -548,66 +948,119 @@ CHAT_UI_HTML = """<!DOCTYPE html>
       try {
         const res = await fetch("/health");
         const data = await res.json();
-        statusBadge.textContent = `${data.prompt_version} · ${data.indexed_chunks} chunks`;
+        statusBadge.textContent = `${data.prompt_version} · ${data.model} · ${data.indexed_chunks} chunks`;
       } catch {
         statusBadge.textContent = "offline";
       }
     }
 
-    function appendMessage(text, cls, metaData = null) {
+    function createMessageBubble(initialText, cls) {
       const div = document.createElement("div");
       div.className = `msg ${cls}`;
-      div.textContent = text;
-
-      if (metaData) {
-        const meta = document.createElement("div");
-        meta.className = "meta";
-
-        if (metaData.citations && metaData.citations.length > 0) {
-          metaData.citations.forEach((c) => {
-            const pill = document.createElement("span");
-            pill.className = "cite-pill";
-            pill.textContent = c;
-            meta.appendChild(pill);
-          });
-        }
-
-        const stats = document.createElement("span");
-        stats.textContent = `role: ${metaData.role} · ${metaData.prompt_version} · ${metaData.model} · ${metaData.latency_ms}ms`;
-        meta.appendChild(stats);
-        div.appendChild(meta);
-      }
-
+      const body = document.createElement("div");
+      body.className = "msg-body";
+      body.textContent = initialText;
+      div.appendChild(body);
       messagesEl.appendChild(div);
       messagesEl.scrollTop = messagesEl.scrollHeight;
-      return div;
+      return { div, body };
+    }
+
+    function attachMeta(div, metaData) {
+      const meta = document.createElement("div");
+      meta.className = "meta";
+
+      if (metaData.cached) {
+        const cachePill = document.createElement("span");
+        cachePill.className = "cache-pill";
+        cachePill.textContent = "CACHED";
+        meta.appendChild(cachePill);
+      }
+
+      if (metaData.citations && metaData.citations.length > 0) {
+        metaData.citations.forEach((c) => {
+          const pill = document.createElement("span");
+          pill.className = "cite-pill";
+          pill.textContent = c;
+          meta.appendChild(pill);
+        });
+      }
+
+      const timing = metaData.cached
+        ? `${metaData.latency_ms}ms`
+        : `total ${metaData.latency_ms}ms (rag ${metaData.retrieval_ms}ms · llm ${metaData.llm_ms}ms)`;
+      const stats = document.createElement("span");
+      stats.textContent = `role: ${metaData.role} · ${metaData.prompt_version} · ${metaData.model} · ${timing}`;
+      meta.appendChild(stats);
+      div.appendChild(meta);
+      messagesEl.scrollTop = messagesEl.scrollHeight;
     }
 
     async function askQuestion(question) {
       const role = roleEl.value;
-      appendMessage(`[${role}] ${question}`, "user");
-      const thinkingEl = appendMessage("Searching authorized docs & generating answer...", "bot");
+      createMessageBubble(`[${role}] ${question}`, "user");
+      const { div: botDiv, body: botBody } = createMessageBubble("Searching authorized docs...", "bot");
       sendBtn.disabled = true;
 
       try {
-        const res = await fetch("/v1/ask", {
+        const res = await fetch("/v1/ask/stream", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ question, user_role: role }),
         });
 
-        const data = await res.json();
-        thinkingEl.remove();
-
-        if (!res.ok) {
-          appendMessage(`Error (${res.status}): ${data.detail || "Request failed"}`, "bot error");
+        if (!res.ok || !res.body) {
+          const text = await res.text();
+          botDiv.classList.add("error");
+          botBody.textContent = `Error (${res.status}): ${text || "Request failed"}`;
           return;
         }
 
-        appendMessage(data.answer, "bot", { ...data, role });
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let started = false;
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          const events = buffer.split("\\n\\n");
+          buffer = events.pop() || "";
+
+          for (const rawEvent of events) {
+            if (!rawEvent.trim()) continue;
+            let eventType = "message";
+            let dataStr = "";
+            for (const line of rawEvent.split("\\n")) {
+              if (line.startsWith("event:")) eventType = line.slice(6).trim();
+              if (line.startsWith("data:")) dataStr += line.slice(5).trim();
+            }
+            if (!dataStr) continue;
+            const payload = JSON.parse(dataStr);
+
+            if (eventType === "token") {
+              if (!started) {
+                botBody.textContent = "";
+                started = true;
+              }
+              botBody.textContent += payload.text;
+              messagesEl.scrollTop = messagesEl.scrollHeight;
+            } else if (eventType === "done") {
+              if (!started) {
+                botBody.textContent = payload.answer;
+              }
+              attachMeta(botDiv, { ...payload, role });
+            } else if (eventType === "error") {
+              botDiv.classList.add("error");
+              botBody.textContent = `Error (${payload.status || 500}): ${payload.detail || "Stream failed"}`;
+            }
+          }
+        }
       } catch (err) {
-        thinkingEl.remove();
-        appendMessage(`Network error: ${err.message}`, "bot error");
+        botDiv.classList.add("error");
+        botBody.textContent = `Network error: ${err.message}`;
       } finally {
         sendBtn.disabled = false;
         inputEl.focus();

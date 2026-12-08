@@ -23,6 +23,9 @@ class PromptConfig(BaseModel):
     version: str
     model: str
     temperature: float = 0.1
+    max_output_tokens: int = 256
+    thinking_budget: int | None = 0
+    thinking_level: str | None = "MINIMAL"
     system_prompt: str
 
 
@@ -43,7 +46,9 @@ class Settings(BaseModel):
     sparse_vector_name: str = "bm25"
 
     retrieval_prefetch_limit: int = 20
-    retrieval_top_k: int = 5
+    retrieval_top_k: int = 3
+    cache_ttl_seconds: int = 300
+    cache_max_entries: int = 256
     valid_roles: tuple[str, ...] = ("intern", "employee", "hr_admin")
     fallback_answer: str = "I don't know based on current company docs. Please contact HR."
 
